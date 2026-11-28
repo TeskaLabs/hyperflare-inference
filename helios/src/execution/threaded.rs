@@ -57,6 +57,31 @@ fn receive<T>(
             .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     }
 }
+/// Merge each in-process rank's completion into the root completion: the agreement check,
+/// the timing merge, and the sticky Engram failure merge. A failure observed on one rank
+/// invalidates the frame for every rank, so any peer's `engram_failure` is carried to the
+/// root completion the shared scheduler sees.
+pub(super) fn merge_peer_completions(
+    root: &mut FrameCompletion,
+    manifest: &ExecutionManifest,
+    completions: impl IntoIterator<Item = FrameCompletion>,
+) -> Result<()> {
+    for (index, completion) in completions.into_iter().enumerate() {
+        let agreement = if manifest.graphs[root.graph_index].kind == super::GraphKind::Speculative
+        {
+            super::parallel::agree_speculative
+        } else {
+            super::parallel::agree
+        };
+        agreement(root, &completion)
+            .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+        root.timing.merge_rank(index + 1, completion.timing)?;
+        if root.engram_failure.is_none() {
+            root.engram_failure = completion.engram_failure;
+        }
+    }
+    Ok(())
+}
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
@@ -951,19 +976,17 @@ impl ThreadedExecutor {
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();
-        for index in 0..self.peers.len() {
-            let completion = frame.completions[index + 1].take().unwrap();
-            let agreement = if self.local.manifest().graphs[root.graph_index].kind
-                == super::GraphKind::Speculative
-            {
-                super::parallel::agree_speculative
-            } else {
-                super::parallel::agree
-            };
-            agreement(&root, &completion)
-                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            root.timing.merge_rank(index + 1, completion.timing)?;
-        }
+        // Partitioned tables give each rank its own store session; any rank's failure
+        // invalidates the frame for every rank.
+        merge_peer_completions(
+            &mut root,
+            self.local.manifest(),
+            frame
+                .completions
+                .into_iter()
+                .skip(1)
+                .map(Option::unwrap),
+        )?;
         root.timing.queued = frame.queued;
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok(Some(root))
@@ -2300,6 +2323,135 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn peer_engram_failure_reaches_the_root_completion_across_in_process_ranks() {
+        // A transient Engram store outage on one in-process rank must invalidate the frame
+        // for every rank: the merged root completion carries the peer's engram_failure, so
+        // the shared scheduler retires the frame's requests as device errors. Peer threads
+        // run the real coordinate_step commit barrier before rank zero merges completions.
+        const PEERS: usize = 2;
+        let ring = Arc::new(DispatchRing::new(256, 4));
+        let collective = Arc::new(std::sync::Barrier::new(PEERS + 1));
+        let mut workers = Vec::with_capacity(PEERS);
+        for peer_id in 0..PEERS {
+            let peer_ring = ring.clone();
+            let barrier = collective.clone();
+            workers.push(thread::spawn(move || {
+                assert_eq!(peer_ring.wait_next(1), DispatchEvent::Step);
+                peer_ring.mark_peer_ready(peer_id, 1);
+                assert_eq!(
+                    peer_ring.wait_decision(1, Duration::from_secs(5)).unwrap(),
+                    DecisionEvent::Commit
+                );
+                // The peer launches the committed collective before reporting its completion.
+                barrier.wait();
+                assert_eq!(peer_ring.wait_next(2), DispatchEvent::Drain);
+            }));
+        }
+        let data = 7u64.to_le_bytes();
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 0,
+            bytes: &data,
+        }];
+        let mut next_epoch = 1u64;
+        assert_eq!(
+            unsafe {
+                coordinate_step(
+                    &ring,
+                    PEERS,
+                    &mut next_epoch,
+                    Fence(1),
+                    0,
+                    false,
+                    &uploads,
+                    Duration::from_secs(5),
+                    || invalid("unexpected peer exit"),
+                    &mut (),
+                    |_| Ok(Some(Fence(1))),
+                    |_| {
+                        assert_eq!(
+                            ring.poll_decision(1),
+                            Some(DecisionEvent::Commit),
+                            "peer commit must be published before local CUDA submission"
+                        );
+                        collective.wait();
+                        Ok(Some(Fence(1)))
+                    },
+                )
+                .unwrap()
+            },
+            Some(Fence(1))
+        );
+        ring.request_drain();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        // Rank zero's local completion succeeds; peer 1's Engram gather failed, so its
+        // completion carries the store error. The merged root must surface that failure.
+        let mut root = FrameCompletion {
+            fence: Fence(1),
+            graph_index: 0,
+            timing: crate::execution::ExecutionTiming::default(),
+            records: vec![crate::execution::CompletionRecord {
+                status: 1,
+                ..Default::default()
+            }]
+            .into(),
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence: None,
+            speculative_survival: None,
+            engram_failure: None,
+        };
+        let peer_ok = FrameCompletion {
+            fence: Fence(1),
+            graph_index: 0,
+            timing: crate::execution::ExecutionTiming::default(),
+            records: vec![crate::execution::CompletionRecord {
+                status: 1,
+                ..Default::default()
+            }]
+            .into(),
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence: None,
+            speculative_survival: None,
+            engram_failure: None,
+        };
+        let peer_failed = FrameCompletion {
+            fence: Fence(1),
+            graph_index: 0,
+            timing: crate::execution::ExecutionTiming::default(),
+            records: vec![crate::execution::CompletionRecord {
+                status: 1,
+                ..Default::default()
+            }]
+            .into(),
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence: None,
+            speculative_survival: None,
+            engram_failure: Some(invalid("embedding table store is unreachable")),
+        };
+        let manifest = super::super::tests::manifest();
+        merge_peer_completions(
+            &mut root,
+            &manifest,
+            [peer_ok, peer_failed].into_iter(),
+        )
+        .unwrap();
+        assert!(
+            root.engram_failure.is_some(),
+            "a peer's Engram failure must reach the root completion"
+        );
+        assert_eq!(
+            root.engram_failure.as_ref().unwrap().to_string(),
+            "embedding table store is unreachable"
+        );
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
