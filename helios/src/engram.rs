@@ -59,10 +59,22 @@ pub(crate) struct Stats {
     fabric_wait_ns: AtomicU64,
 }
 
+/// Write each `(name, kind, help, counter)` as one `flare_engram_` series.
+#[cfg(feature = "server")]
+fn series(text: &mut String, rows: &[(&str, &str, &str, &AtomicU64)]) {
+    for (name, kind, help, counter) in rows {
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {}",
+            counter.load(Ordering::Relaxed)
+        );
+    }
+}
+
 impl Stats {
     #[cfg(feature = "server")]
     pub(crate) fn render(&self, text: &mut String) {
-        for (name, kind, help, counter) in [
+        series(text, &[
             (
                 "gathers_total",
                 "counter",
@@ -153,16 +165,10 @@ impl Stats {
                 "Cumulative worker wall time processing disk completions and copying rows, excluding completion waits.",
                 &self.disk_complete_ns,
             ),
-        ] {
-            let _ = writeln!(
-                text,
-                "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {}",
-                counter.load(Ordering::Relaxed)
-            );
-        }
+        ]);
         #[cfg(feature = "engram-rdma")]
         if self.fabric {
-            for (name, kind, help, counter) in [
+            series(text, &[
                 (
                     "fabric_reads_total",
                     "counter",
@@ -181,13 +187,7 @@ impl Stats {
                     "Cumulative worker wall time posting and completing Engram store READs.",
                     &self.fabric_wait_ns,
                 ),
-            ] {
-                let _ = writeln!(
-                    text,
-                    "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {}",
-                    counter.load(Ordering::Relaxed)
-                );
-            }
+            ]);
         }
     }
 }
@@ -411,29 +411,7 @@ impl Shared {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
-        if (storage == Storage::Fabric) != store.is_some() {
-            return Err("fabric embedding-table storage and a store endpoint require each other".into());
-        }
         let status = store.as_ref().map(|connect| connect.status.clone());
-        #[cfg(not(feature = "engram-rdma"))]
-        if store.is_some() {
-            return Err(fabric::NO_RDMA.into());
-        }
-        #[cfg(feature = "engram-rdma")]
-        let stats = Arc::new(Stats {
-            fabric: store.is_some(),
-            ..Stats::default()
-        });
-        #[cfg(not(feature = "engram-rdma"))]
-        let stats = Arc::new(Stats::default());
-        #[cfg(feature = "engram-rdma")]
-        let session = match store {
-            Some(connect) => {
-                let planes = index.tables.iter().map(|table| table.planes).collect::<Vec<_>>();
-                Some(fabric::Session::connect(connect, &planes)?)
-            }
-            None => None,
-        };
         let index = Arc::new(index);
         let table_bytes: u128 = index
             .tables
@@ -441,43 +419,69 @@ impl Shared {
             .flat_map(|table| &table.planes)
             .map(|plane| plane.nbytes as u128)
             .sum();
-        let readers = index
-            .tables
-            .iter()
-            .enumerate()
-            .map(|(ordinal, table)| {
-                let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
-                let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
-                    .map_err(|_| "embedding row cache exceeds host address range")?;
-                let rows = max_tokens
-                    .checked_mul(table.heads)
-                    .ok_or("embedding row capacity exceeds host range")?;
-                #[cfg(feature = "engram-rdma")]
-                if let Some(session) = &session {
-                    return reader::Reader::from_fabric(
-                        files,
-                        &table.planes,
-                        session.clone(),
-                        ordinal,
-                        budget,
-                        rows,
-                        stats.clone(),
-                        resident_scales,
-                    );
-                }
-                let _ = ordinal;
-                reader::Reader::from_files(
-                    files,
-                    &table.planes,
-                    storage == Storage::Ram,
-                    budget,
-                    rows,
-                    stats.clone(),
-                    workers,
-                    resident_scales,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Each table's share of the row-cache budget and its gather capacity in rows.
+        let sizes = |table: &Table| -> Result<(usize, usize)> {
+            let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
+            let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
+                .map_err(|_| "embedding row cache exceeds host address range")?;
+            let rows = max_tokens
+                .checked_mul(table.heads)
+                .ok_or("embedding row capacity exceeds host range")?;
+            Ok((budget, rows))
+        };
+        let (stats, readers) = match store {
+            None => {
+                let stats = Arc::new(Stats::default());
+                let readers = index
+                    .tables
+                    .iter()
+                    .map(|table| {
+                        let (budget, rows) = sizes(table)?;
+                        reader::Reader::from_files(
+                            files,
+                            &table.planes,
+                            storage == Storage::Ram,
+                            budget,
+                            rows,
+                            stats.clone(),
+                            workers,
+                            resident_scales,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (stats, readers)
+            }
+            #[cfg(feature = "engram-rdma")]
+            Some(connect) => {
+                let stats = Arc::new(Stats {
+                    fabric: true,
+                    ..Stats::default()
+                });
+                let planes = index.tables.iter().map(|table| table.planes).collect::<Vec<_>>();
+                let session = fabric::Session::connect(connect, &planes)?;
+                let readers = index
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, table)| {
+                        let (budget, rows) = sizes(table)?;
+                        reader::Reader::from_fabric(
+                            files,
+                            &table.planes,
+                            session.clone(),
+                            ordinal,
+                            budget,
+                            rows,
+                            stats.clone(),
+                            resident_scales,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (stats, readers)
+            }
+            #[cfg(not(feature = "engram-rdma"))]
+            Some(_) => return Err(fabric::NO_RDMA.into()),
+        };
         Self::with_readers(index, readers, ranks, max_tokens, context, device, stats, status)
     }
 

@@ -848,14 +848,6 @@ impl CachedReader {
             planes[0].nbytes / planes[0].row_bytes,
             row_bytes,
         )?;
-        // RDMA READs land in this workspace, never in the CUDA-mapped staging frames. Register
-        // it after the last fallible step, so an error never frees it while registered.
-        #[cfg(feature = "engram-rdma")]
-        let (mut miss, mut miss_output) = (miss, miss_output);
-        #[cfg(feature = "engram-rdma")]
-        if let Miss::Fabric(reader) = &mut miss {
-            reader.register(&mut miss_output)?;
-        }
         let bytes = cache.bytes() + workspace;
         stats
             .capacity_rows
@@ -1094,7 +1086,14 @@ impl Reader {
             None
         };
         let miss = Miss::Fabric(super::fabric::Reader::new(session, table, scales, stats.clone()));
-        let cached = CachedReader::new(miss, stats.clone(), planes, cache_bytes, max_rows)?;
+        let mut cached = CachedReader::new(miss, stats.clone(), planes, cache_bytes, max_rows)?;
+        // RDMA READs land in the miss workspace, never in the CUDA-mapped staging frames. It is
+        // registered once the cache is complete, so no construction error frees it while
+        // registered, and the cache declares the miss reader first, so the registration is
+        // released before the workspace.
+        if let Miss::Fabric(reader) = &mut cached.miss {
+            reader.register(&mut cached.miss_output)?;
+        }
         Ok(Self {
             data: Data::Cached(Box::new(cached)),
             stats,

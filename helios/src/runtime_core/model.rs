@@ -837,29 +837,27 @@ impl NativeModel {
                 let direct_files =
                     super::engram::direct_files(engram.iter_mut().map(|(index, _)| index), &files)?;
                 let store_status = options
-                    .embedding_store()
-                    .map(|endpoint| crate::engram::fabric::Status::new(&endpoint.address));
+                    .embedding_table_store
+                    .as_deref()
+                    .map(crate::engram::fabric::Status::new);
                 let mut bindings = Vec::new();
                 for ((index, ranks), tokens) in engram.into_iter().zip(engram_tokens) {
                     let first = ranks[0];
-                    // Ranks with identical catalogs share one table group and one session;
-                    // the store serves any of them the same planes.
-                    let store = match (options.embedding_store(), &store_status) {
-                        (Some(endpoint), Some(status)) => {
-                            let (rank, world) = model
-                                .cluster
-                                .as_ref()
-                                .map_or((first, cores.len()), |c| (c.rank, c.world));
-                            Some(crate::engram::fabric::Connect {
-                                endpoint,
-                                identity: core_identity,
-                                rank: u32::try_from(rank)
-                                    .map_err(|_| invalid("rank exceeds the store protocol range"))?,
-                                world: u32::try_from(world)
-                                    .map_err(|_| invalid("rank count exceeds the store protocol range"))?,
-                                status: status.clone(),
-                            })
-                        }
+                    // Ranks group by catalog equality, which compares each plane's file, offset
+                    // and size: replicated tables form one group, and each row-sharded rank forms
+                    // its own. Every group opens one store session as its first rank. Fabric
+                    // storage keeps every rank in this process, so the core count is the
+                    // tensor-parallel size the store checks.
+                    let store = match (&options.embedding_table_store, &store_status) {
+                        (Some(address), Some(status)) => Some(crate::engram::fabric::Connect {
+                            address: address.clone(),
+                            identity: core_identity,
+                            rank: u32::try_from(first)
+                                .map_err(|_| invalid("rank exceeds the store protocol range"))?,
+                            world: u32::try_from(cores.len())
+                                .map_err(|_| invalid("rank count exceeds the store protocol range"))?,
+                            status: status.clone(),
+                        }),
                         _ => None,
                     };
                     let shared = crate::engram::Shared::new(

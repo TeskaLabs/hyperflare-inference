@@ -9,9 +9,9 @@
 //! A session owns the TCP control connection on a background thread: `HELLO`, the
 //! queue-pair exchange, a one-second heartbeat, and reconnection with capped exponential
 //! backoff. The connected queue pairs form a link that table workers borrow. A worker that
-//! sees a READ fail marks the link broken; the session withdraws it, reports the store down,
-//! and builds a new link. Workers never block on reconnection: without a ready link their
-//! gather fails at once as unavailable.
+//! sees a READ fail withdraws the link and reports the store down at once; the session then
+//! closes the connection and builds a new link. Workers never block on reconnection: without a
+//! ready link their gather fails at once as unavailable.
 
 use super::{
     Connect, Failure, lock, plan,
@@ -20,12 +20,13 @@ use super::{
         TableLayout, VERSION,
     },
     unavailable,
-    verbs::{Access, Device, Lane, Region, Role},
+    verbs::{self, Lane, Role},
 };
 use crate::{
     Result,
     engram::{Plane, Stats, reader::{self, Resident}},
 };
+use flare_selene::shared::rdma::{Device, Region, ffi, valid_mtu};
 use std::{
     io,
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
@@ -37,9 +38,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Queue pairs of one session; each table group opens one session.
+const LANES: u8 = 4;
+/// Bound on connecting, each control exchange, and each gather's RDMA READs.
+const TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Read timeout of the supervising loop, which bounds how long a broken link or a stop
+/// Read timeout of the supervising loop, which bounds how long a withdrawn link or a stop
 /// request waits to be noticed.
 const POLL: Duration = Duration::from_millis(100);
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
@@ -64,17 +69,6 @@ struct Link {
     lanes: Vec<Mutex<Lane>>,
     tables: Vec<RemoteTable>,
     max_read: usize,
-    broken: Mutex<Option<String>>,
-}
-
-impl Link {
-    fn broken(&self) -> Option<String> {
-        lock(&self.broken).clone()
-    }
-    fn mark_broken(&self, reason: &str) {
-        lock(&self.broken)
-            .get_or_insert_with(|| reason.to_owned());
-    }
 }
 
 struct Inner {
@@ -82,6 +76,10 @@ struct Inner {
     address: SocketAddr,
     tables: Vec<TableLayout>,
     device: Arc<Device>,
+    /// The local port's active MTU in bytes.
+    mtu: u32,
+    /// The ready link. A session counts as ready in its [`super::Status`] exactly while this
+    /// holds a link.
     link: Mutex<Option<Arc<Link>>>,
     stop: AtomicBool,
     signal: (Mutex<()>, Condvar),
@@ -90,6 +88,23 @@ struct Inner {
 impl Inner {
     fn link(&self) -> Option<Arc<Link>> {
         lock(&self.link).clone()
+    }
+
+    fn is_ready(&self, link: &Arc<Link>) -> bool {
+        lock(&self.link)
+            .as_ref()
+            .is_some_and(|ready| Arc::ptr_eq(ready, link))
+    }
+
+    /// Withdraw `link` if it is still the ready link and report the session down. A worker
+    /// whose READ failed and the session thread whose connection ended may both call this for
+    /// one link; only the first withdraws it.
+    fn withdraw(&self, link: &Arc<Link>, reason: String) {
+        let mut ready = lock(&self.link);
+        if ready.as_ref().is_some_and(|ready| Arc::ptr_eq(ready, link)) {
+            *ready = None;
+            self.connect.status.down(true, reason);
+        }
     }
 
     /// Sleep for `duration` unless a stop request arrives first; true when stopping.
@@ -122,20 +137,18 @@ impl Session {
     /// A store that refuses this core fails here; an unreachable store leaves the session
     /// down and reconnecting.
     pub(crate) fn connect(connect: Connect, tables: &[[Plane; 2]]) -> Result<Arc<Self>> {
-        let endpoint = &connect.endpoint;
-        if !(1..=protocol::MAX_LANES).contains(&endpoint.lanes) {
-            return Err("Engram store lanes must be 1 through 8".into());
-        }
-        let address = endpoint
+        let address = connect
             .address
             .to_socket_addrs()
-            .map_err(|error| format!("resolve Engram store {}: {error}", endpoint.address))?
+            .map_err(|error| format!("resolve Engram store {}: {error}", connect.address))?
             .next()
-            .ok_or_else(|| format!("Engram store {} has no address", endpoint.address))?;
+            .ok_or_else(|| format!("Engram store {} has no address", connect.address))?;
         let local = route(address)
             .map_err(|error| format!("find the route to Engram store {address}: {error}"))?;
         let device = Device::open(local)
             .map_err(|error| format!("open the RDMA device for Engram store {address}: {error}"))?;
+        let mtu = verbs::mtu(&device)
+            .map_err(|error| format!("RDMA device for Engram store {address}: {error}"))?;
         let tables = tables
             .iter()
             .enumerate()
@@ -161,17 +174,19 @@ impl Session {
             address,
             tables,
             device,
+            mtu,
             link: Mutex::new(None),
             stop: AtomicBool::new(false),
             signal: (Mutex::new(()), Condvar::new()),
         });
         let status = inner.connect.status.clone();
         status.register();
-        let (stream, ready) = match establish(&inner) {
+        let connection = match establish(&inner) {
             Ok((stream, link)) => {
-                *lock(&inner.link) = Some(Arc::new(link));
+                let link = Arc::new(link);
+                *lock(&inner.link) = Some(link.clone());
                 status.up(false);
-                (Some(stream), true)
+                Some((stream, link))
             }
             Err(Failure::Fatal(reason)) => {
                 status.unregister(false);
@@ -179,13 +194,14 @@ impl Session {
             }
             Err(Failure::Transient(reason)) => {
                 status.down(false, reason);
-                (None, false)
+                None
             }
         };
+        let ready = connection.is_some();
         let worker = inner.clone();
         let thread = thread::Builder::new()
             .name("flare-engram-store".into())
-            .spawn(move || run(worker, stream, ready))
+            .spawn(move || run(worker, connection))
             .map_err(|error| {
                 status.unregister(ready);
                 format!("start the Engram store session: {error}")
@@ -197,18 +213,17 @@ impl Session {
     }
 
     /// The ready link, an unavailable error while the store is down, or a fatal error after
-    /// the store refused this core.
+    /// the store refused this core or a READ failed fatally.
     fn link(&self) -> Result<Arc<Link>> {
         if let Some(reason) = self.inner.connect.status.failure() {
             return Err(format!("embedding table store failed: {reason}").into());
         }
-        match self.inner.link() {
-            Some(link) if link.broken().is_none() => Ok(link),
-            _ => Err(unavailable(format!(
+        self.inner.link().ok_or_else(|| {
+            unavailable(format!(
                 "embedding table store {} is unreachable",
-                self.inner.connect.endpoint.address
-            ))),
-        }
+                self.inner.connect.address
+            ))
+        })
     }
 }
 
@@ -225,30 +240,26 @@ impl Drop for Session {
     }
 }
 
-fn run(inner: Arc<Inner>, mut stream: Option<TcpStream>, mut ready: bool) {
+fn run(inner: Arc<Inner>, mut connection: Option<(TcpStream, Arc<Link>)>) {
     let status = inner.connect.status.clone();
-    let mut connected = ready;
+    let mut connected = connection.is_some();
     let mut backoff = MIN_BACKOFF;
     loop {
-        if let Some(stream) = stream.take() {
-            let reason = supervise(&inner, stream);
-            if let Some(link) = lock(&inner.link).take() {
-                link.mark_broken(&reason);
-            }
-            status.down(ready, reason);
-            ready = false;
+        if let Some((stream, link)) = connection.take() {
+            let reason = supervise(&inner, stream, &link);
+            inner.withdraw(&link, reason);
             backoff = MIN_BACKOFF;
         }
         if inner.wait(backoff) {
             break;
         }
         match establish(&inner) {
-            Ok((connection, link)) => {
-                *lock(&inner.link) = Some(Arc::new(link));
+            Ok((stream, link)) => {
+                let link = Arc::new(link);
+                *lock(&inner.link) = Some(link.clone());
                 status.up(connected);
                 connected = true;
-                ready = true;
-                stream = Some(connection);
+                connection = Some((stream, link));
             }
             Err(Failure::Fatal(reason)) => {
                 status.fail(reason);
@@ -260,14 +271,11 @@ fn run(inner: Arc<Inner>, mut stream: Option<TcpStream>, mut ready: bool) {
             }
         }
     }
-    if let Some(link) = lock(&inner.link).take() {
-        link.mark_broken("session closed");
-    }
-    status.unregister(ready);
+    status.unregister(lock(&inner.link).take().is_some());
 }
 
-/// Hold one connection until it fails, the link breaks, or the session stops.
-fn supervise(inner: &Inner, mut stream: TcpStream) -> String {
+/// Hold one connection until it fails, a worker withdraws its link, or the session stops.
+fn supervise(inner: &Inner, mut stream: TcpStream, link: &Arc<Link>) -> String {
     if let Err(error) = stream.set_read_timeout(Some(POLL)) {
         return format!("control connection failed: {error}");
     }
@@ -280,9 +288,9 @@ fn supervise(inner: &Inner, mut stream: TcpStream) -> String {
             let _ = protocol::write(&mut stream, &Message::Bye);
             return "session closed".into();
         }
-        if let Some(reason) = inner.link().and_then(|link| link.broken()) {
+        if !inner.is_ready(link) {
             let _ = protocol::write(&mut stream, &Message::Bye);
-            return reason;
+            return "a table worker withdrew the link after a failed READ".into();
         }
         if sent.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
             if let Err(error) = protocol::write(&mut stream, &Message::Heartbeat(sequence)) {
@@ -321,7 +329,7 @@ fn validate(ok: &HelloOk, tables: &[TableLayout], lanes: u8, mtu: u32) -> std::r
     if ok.depth == 0 || ok.max_read_bytes == 0 {
         return Err("the store accepts no RDMA READs".into());
     }
-    if !protocol::valid_mtu(ok.mtu) || ok.mtu > mtu {
+    if !valid_mtu(ok.mtu) || ok.mtu > mtu {
         return Err(format!("the store selected path MTU {} for a port MTU of {mtu}", ok.mtu));
     }
     if ok.tables.len() != tables.len() {
@@ -356,26 +364,23 @@ fn refused(code: protocol::Code, message: &str) -> Failure {
 
 /// One connection attempt: `HELLO`, validation, queue-pair exchange, and RTS on every lane.
 fn establish(inner: &Inner) -> std::result::Result<(TcpStream, Link), Failure> {
-    let endpoint = &inner.connect.endpoint;
-    let timeout = endpoint.timeout;
     inner
         .device
         .refresh()
         .map_err(|error| Failure::Transient(format!("local RoCE interface: {error}")))?;
-    let mut stream = TcpStream::connect_timeout(&inner.address, timeout)
+    let mut stream = TcpStream::connect_timeout(&inner.address, TIMEOUT)
         .map_err(|error| Failure::Transient(format!("connect to {}: {error}", inner.address)))?;
     stream
         .set_nodelay(true)
-        .and_then(|()| stream.set_read_timeout(Some(timeout)))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .and_then(|()| stream.set_read_timeout(Some(TIMEOUT)))
+        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
         .map_err(|error| Failure::Transient(format!("configure the control connection: {error}")))?;
-    let lanes = endpoint.lanes as u8;
     let hello = Hello {
         identity: inner.connect.identity,
         rank: inner.connect.rank,
         world: inner.connect.world,
-        lanes,
-        mtu: inner.device.mtu,
+        lanes: LANES,
+        mtu: inner.mtu,
         tables: inner.tables.clone(),
     };
     protocol::write(&mut stream, &Message::Hello(hello)).map_err(|e| failure("send HELLO", e))?;
@@ -390,8 +395,8 @@ fn establish(inner: &Inner) -> std::result::Result<(TcpStream, Link), Failure> {
         _ => return Err(Failure::Fatal("the store answered HELLO with an unexpected message".into())),
     };
     let (depth, max_read) =
-        validate(&ok, &inner.tables, lanes, inner.device.mtu).map_err(Failure::Fatal)?;
-    let depth = depth.min(inner.device.initiator_depth);
+        validate(&ok, &inner.tables, LANES, inner.mtu).map_err(Failure::Fatal)?;
+    let depth = depth.min(inner.device.limits().initiator_depth);
     let mut created = Vec::with_capacity(usize::from(ok.lanes));
     for _ in 0..ok.lanes {
         created.push(
@@ -421,7 +426,6 @@ fn establish(inner: &Inner) -> std::result::Result<(TcpStream, Link), Failure> {
             lanes: created.into_iter().map(Mutex::new).collect(),
             tables: ok.tables,
             max_read,
-            broken: Mutex::new(None),
         },
     ))
 }
@@ -464,7 +468,7 @@ impl Reader {
                 &self.session.inner.device,
                 workspace.as_mut_ptr(),
                 workspace.len(),
-                Access::LocalWrite,
+                ffi::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE.0,
             )
         }
         .map_err(|error| {
@@ -512,14 +516,7 @@ impl Reader {
             };
             plan::plan(ids, &[weight_plane, scale_plane], link.max_read, &mut self.reads)?;
         }
-        execute(
-            &link,
-            self.table,
-            &self.reads,
-            region,
-            self.session.inner.connect.endpoint.timeout,
-            &self.stats,
-        )
+        execute(&self.session.inner, &link, self.table, &self.reads, region, &self.stats)
     }
 }
 
@@ -538,17 +535,17 @@ fn idle(empty: &mut u32, progressed: bool) {
 
 /// Post `reads` on the table's lane within its confirmed depth and poll them to completion on
 /// the calling worker thread. On any failure the lane is moved to ERR and drained, so no READ
-/// can write the workspace after this returns.
+/// can write the workspace after this returns, and the link is withdrawn.
 fn execute(
-    link: &Link,
+    inner: &Inner,
+    link: &Arc<Link>,
     table: usize,
     reads: &[plan::Read],
     region: &Region,
-    timeout: Duration,
     stats: &Stats,
 ) -> Result<()> {
     let begin = Instant::now();
-    let deadline = begin + timeout;
+    let deadline = begin + TIMEOUT;
     // Concurrent table workers spread over the lanes; workers mapped to one lane take turns.
     let mut lane = lock(&link.lanes[table % link.lanes.len()]);
     let (base, lkey) = (region.address(), region.lkey());
@@ -574,7 +571,7 @@ fn execute(
         if failure.is_none() && Instant::now() >= deadline {
             failure = Some(Failure::Transient(format!(
                 "Engram store READs did not complete within {} ms",
-                timeout.as_millis()
+                TIMEOUT.as_millis()
             )));
         }
     }
@@ -590,12 +587,10 @@ fn execute(
             lane.outstanding() == 0
         };
         if !flushed {
-            link.mark_broken("RDMA READs did not flush");
-            return Err(format!(
-                "{} Engram store READs neither completed nor flushed; the miss workspace may still be written",
+            failure = Some(Failure::Fatal(format!(
+                "{} READs neither completed nor flushed; the miss workspace may still be written",
                 lane.outstanding()
-            )
-            .into());
+            )));
         }
     }
     stats.fabric_reads.fetch_add(posted as u64, Ordering::Relaxed);
@@ -609,11 +604,12 @@ fn execute(
     match failure {
         None => Ok(()),
         Some(Failure::Transient(reason)) => {
-            link.mark_broken(&reason);
+            inner.withdraw(link, reason.clone());
             Err(unavailable(format!("embedding table store read failed: {reason}")))
         }
         Some(Failure::Fatal(reason)) => {
-            link.mark_broken(&reason);
+            inner.withdraw(link, reason.clone());
+            inner.connect.status.fail(reason.clone());
             Err(format!("embedding table store read failed: {reason}").into())
         }
     }

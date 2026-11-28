@@ -19,13 +19,14 @@ use super::{
         self, Code, HelloOk, MAX_LANES, MAX_READ, Message, PlaneLayout, Receiver, RemotePlane,
         RemoteTable, STORE_ABI, TableLayout,
     },
-    verbs::{Access, Device, Lane, Region, Role},
+    verbs::{self, Lane, Role},
 };
 use crate::{
     Result,
     engram::{Plane, reader::Resident},
     runtime_core::AuthorizedCore,
 };
+use flare_selene::shared::rdma::{Device, Region, ffi, valid_mtu};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -64,9 +65,11 @@ struct State {
     identity: [u8; 32],
     world: u32,
     device: Arc<Device>,
+    /// The listening port's active MTU in bytes.
+    mtu: u32,
     ranks: HashMap<u32, RankTables>,
     served: RwLock<Option<Vec<Served>>>,
-    stop: Arc<AtomicBool>,
+    stop: AtomicBool,
 }
 
 /// Planes to load: a source file, and per rank the distinct planes of each table.
@@ -116,6 +119,15 @@ pub struct Running {
     pub address: SocketAddr,
 }
 
+impl Running {
+    /// Wait up to `poll`. True while the listener still accepts connections, which it does
+    /// until the store is dropped.
+    pub fn wait(&self, poll: Duration) -> bool {
+        thread::sleep(poll);
+        self.accept.as_ref().is_some_and(|accept| !accept.is_finished())
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::Release);
@@ -131,7 +143,6 @@ impl Drop for Running {
 pub fn start(
     core: AuthorizedCore,
     options: &Options,
-    stop: Arc<AtomicBool>,
     report: &mut dyn FnMut(String),
 ) -> Result<Running> {
     let catalog = crate::runtime_core::engram_catalog(core)?;
@@ -143,7 +154,7 @@ pub fn start(
             (rank, index.tables.iter().map(|table| table.planes).collect::<Vec<[Plane; 2]>>())
         })
         .collect::<Vec<_>>();
-    serve(options.listen, catalog.identity, world, &catalog.files, &ranks, stop, report)
+    serve(options.listen, catalog.identity, world, &catalog.files, &ranks, report)
 }
 
 fn serve(
@@ -152,7 +163,6 @@ fn serve(
     world: u32,
     files: &[Arc<File>],
     ranks: &[(usize, Vec<[Plane; 2]>)],
-    stop: Arc<AtomicBool>,
     report: &mut dyn FnMut(String),
 ) -> Result<Running> {
     if listen.ip().is_unspecified() {
@@ -161,6 +171,8 @@ fn serve(
     let layout = layout(files, ranks)?;
     let device = Device::open(listen.ip())
         .map_err(|error| format!("open the RDMA device for {}: {error}", listen.ip()))?;
+    let mtu = verbs::mtu(&device)
+        .map_err(|error| format!("RDMA device for {}: {error}", listen.ip()))?;
     let listener = TcpListener::bind(listen).map_err(|error| format!("listen on {listen}: {error}"))?;
     let address = listener.local_addr().map_err(|error| format!("listen on {listen}: {error}"))?;
     listener
@@ -170,9 +182,10 @@ fn serve(
         identity,
         world,
         device: device.clone(),
+        mtu,
         ranks: layout.ranks,
         served: RwLock::new(None),
-        stop,
+        stop: AtomicBool::new(false),
     });
     let accepting = state.clone();
     let accept = thread::Builder::new()
@@ -185,7 +198,7 @@ fn serve(
         "Engram store: {} distinct planes, {:.1} GiB, for {world} ranks on {} at {address}",
         layout.sources.len(),
         total as f64 / (1u64 << 30) as f64,
-        device.name,
+        device.name(),
     ));
     let loading = Instant::now();
     let mut registration = Duration::ZERO;
@@ -195,7 +208,8 @@ fn serve(
         let bytes = memory.bytes();
         let begin = Instant::now();
         // SAFETY: `Served` keeps the sealed mapping alive for as long as the registration.
-        let region = unsafe { Region::register(&device, bytes.as_ptr(), bytes.len(), Access::RemoteRead) }
+        let access = ffi::ibv_access_flags::IBV_ACCESS_REMOTE_READ.0;
+        let region = unsafe { Region::register(&device, bytes.as_ptr(), bytes.len(), access) }
             .map_err(|error| {
                 format!(
                     "register a {}-byte Engram plane for remote READ: {error}; the store page-locks every plane, so its locked-memory limit (ulimit -l, or LimitMEMLOCK) must be at least {} KiB or unlimited",
@@ -266,7 +280,7 @@ fn handle(mut stream: TcpStream, state: &State) -> io::Result<()> {
         }
         _ => return Err(protocol::invalid("the first message is not HELLO")),
     };
-    if !(1..=MAX_LANES).contains(&usize::from(hello.lanes)) || !protocol::valid_mtu(hello.mtu) {
+    if !(1..=MAX_LANES).contains(&usize::from(hello.lanes)) || !valid_mtu(hello.mtu) {
         return Err(protocol::invalid("HELLO requests an invalid lane count or MTU"));
     }
     if hello.identity != state.identity {
@@ -298,8 +312,8 @@ fn handle(mut stream: TcpStream, state: &State) -> io::Result<()> {
     let Some(served) = served.as_ref() else {
         return refuse(&mut stream, Code::NotReady, "the store is still loading its planes".into());
     };
-    let mtu = hello.mtu.min(state.device.mtu);
-    let depth = state.device.responder_depth;
+    let mtu = hello.mtu.min(state.mtu);
+    let depth = state.device.limits().responder_depth;
     let remote = tables
         .iter()
         .enumerate()
@@ -367,23 +381,24 @@ fn handle(mut stream: TcpStream, state: &State) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    //! Loopback tests need a RoCE v2 device with a loopback GID, for example
-    //! `rdma link add rxe0 type rxe netdev lo`, and run with `FLARE_RUN_RDMA_TESTS=1`.
+    //! The store tests run against a local interface with a RoCE v2 GID, such as a soft-RoCE
+    //! device (`rdma link add rxe0 type rxe netdev eth0`), and skip on a host without one.
 
     use super::*;
     use crate::engram::{
         Stats,
-        fabric::{Connect, Endpoint, Session, Status, transient},
+        fabric::{Connect, Session, Status, transient},
         reader::Reader,
     };
     use std::{io::Write, path::PathBuf};
 
-    fn enabled() -> bool {
-        if std::env::var_os("FLARE_RUN_RDMA_TESTS").is_none() {
-            eprintln!("skipping: set FLARE_RUN_RDMA_TESTS=1 with a RoCE v2 device on loopback");
-            return false;
+    /// A listen address on the first local interface with a RoCE v2 GID.
+    fn rdma_listen() -> Option<SocketAddr> {
+        let address = flare_selene::shared::rdma::test_address();
+        if address.is_none() {
+            eprintln!("skipping: no local interface has a RoCE v2 GID");
         }
-        true
+        address.map(|ip| SocketAddr::new(ip, 0))
     }
 
     struct Fixture {
@@ -431,7 +446,6 @@ mod tests {
             1,
             std::slice::from_ref(&fixture.file),
             &[(0, vec![fixture.planes])],
-            Arc::new(AtomicBool::new(false)),
             &mut |line| eprintln!("{line}"),
         )
         .unwrap()
@@ -439,7 +453,7 @@ mod tests {
 
     fn connect(address: SocketAddr, identity: [u8; 32], status: &Arc<Status>) -> Connect {
         Connect {
-            endpoint: Endpoint { address: address.to_string(), lanes: 2, timeout: Duration::from_millis(2000) },
+            address: address.to_string(),
             identity,
             rank: 0,
             world: 1,
@@ -455,19 +469,15 @@ mod tests {
         }
     }
 
-    fn loopback() -> SocketAddr {
-        "127.0.0.1:0".parse().unwrap()
-    }
-
     #[test]
     fn fabric_gather_equals_disk_gather_with_duplicates_padding_and_unaligned_planes() {
-        if !enabled() {
+        let Some(listen) = rdma_listen() else {
             return;
-        }
+        };
         let rows = 4096;
         let fixture = fixture(rows);
         let identity = [3u8; 32];
-        let running = store(&fixture, loopback(), identity);
+        let running = store(&fixture, listen, identity);
         let status = Status::new(&running.address.to_string());
         let session = Session::connect(connect(running.address, identity, &status), &[fixture.planes]).unwrap();
         wait_ready(&status);
@@ -497,12 +507,12 @@ mod tests {
 
     #[test]
     fn fabric_store_death_fails_the_gather_transiently_and_a_restart_reconnects() {
-        if !enabled() {
+        let Some(listen) = rdma_listen() else {
             return;
-        }
+        };
         let fixture = fixture(512);
         let identity = [4u8; 32];
-        let running = store(&fixture, loopback(), identity);
+        let running = store(&fixture, listen, identity);
         let address = running.address;
         let status = Status::new(&address.to_string());
         let session = Session::connect(connect(address, identity, &status), &[fixture.planes]).unwrap();
@@ -541,11 +551,11 @@ mod tests {
 
     #[test]
     fn fabric_store_refuses_another_core_and_an_unknown_rank() {
-        if !enabled() {
+        let Some(listen) = rdma_listen() else {
             return;
-        }
+        };
         let fixture = fixture(64);
-        let running = store(&fixture, loopback(), [5u8; 32]);
+        let running = store(&fixture, listen, [5u8; 32]);
         let status = Status::new(&running.address.to_string());
         let error = Session::connect(connect(running.address, [6u8; 32], &status), &[fixture.planes]).err().unwrap();
         assert!(error.to_string().contains("core_mismatch"), "{error}");

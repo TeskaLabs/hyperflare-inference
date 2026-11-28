@@ -55,9 +55,10 @@ without interpreting the rest of the body.
    requested lanes, the client port's active MTU, and per table the weight and
    scale plane layout `{row_bytes, nbytes}`.
 2. `HELLO_OK` (store to client): store ABI 1, the selected MTU (the smaller of
-   both ports), the largest READ the store accepts (1 MiB), the
-   confirmed lanes, the READ depth each store queue pair accepts, and per table
-   and plane `{rkey, remote_addr, nbytes, row_bytes}`. The store may instead
+   both ports), the largest READ the store accepts (`MAX_READ` in
+   `helios/src/engram/fabric/protocol.rs`), the confirmed lanes, the READ depth
+   each store queue pair accepts, and per table and plane
+   `{rkey, remote_addr, nbytes, row_bytes}`. The store may instead
    answer `ERROR {code, message}` with `version_unsupported`, `core_mismatch`,
    `plane_layout_mismatch`, `insufficient_memory`, or `not_ready`.
 3. `QP_EXCHANGE`: the client sends `{gid, qpn, psn}` for each lane; the store
@@ -79,8 +80,8 @@ whichever ranks connect.
 
 The store's identity is the SHA-256 digest of the core's signed envelope; the
 signature also covers the digest of every companion file the store reads. A
-client presents the identity of the core it loaded. The store answers `core_mismatch`
-for another identity or another tensor-parallel size, and
+client presents the identity of the core it loaded. The store answers
+`core_mismatch` for another identity or another tensor-parallel size, and
 `plane_layout_mismatch` for a rank it does not serve or a table layout that
 differs from its catalog, so it cannot serve bytes that do not belong to the
 client's core. A byte-identical core published under two revision names has one
@@ -93,31 +94,42 @@ commands; a client can only READ registered planes at the keys and addresses
 `HELLO_OK` returned, and the store returns them only after validating the
 client's identity and layout.
 
-The row cache passes misses as sorted, unique row IDs. A run of consecutive IDs
+The READ planner takes the miss IDs in the order the row cache passes them,
+which is ascending and without duplicates. Each run of IDs that increase by one
 is one READ of `run_length × row_bytes` from `remote_addr + first_id ×
 row_bytes` into the run's offset in the miss workspace: weights at
-`row × weight_bytes`, scales at `count × weight_bytes + row × scale_bytes`. A
-READ longer than 1 MiB is split. Every READ is signalled.
+`row × weight_bytes`, scales at `count × weight_bytes + row × scale_bytes`. Any
+other step between IDs, including a repeated or smaller ID, starts a new READ,
+so the planner reads every order correctly. A READ longer than the store's
+largest READ is split. Every READ is signalled.
 
-Each serving process opens four lanes (reliable-connected queue pairs) per
-table group. A gather takes the lane `table mod 4`, so concurrent table workers
-spread over the lanes and workers mapped to one lane take turns. Connecting,
-each control exchange, and each gather's READs are bounded by five seconds. A lane's READs in
-flight never exceed its confirmed depth: the client requests the smaller of its
-device's `max_qp_init_rd_atom` and the store's `max_qp_rd_atom`, and reads back
-the depth the device set. The worker polls completions on its own thread,
-spinning and yielding after 1024 empty polls.
+A table group is the set of ranks whose Engram catalogs are identical, plane for
+plane. Replicated tables put every rank of the process in one group;
+row-sharded tables put each rank in its own. Each group opens one session to the
+store, as its first rank, with four lanes (reliable-connected queue pairs;
+`LANES` in `helios/src/engram/fabric/client.rs`), so a row-sharded
+tensor-parallel 4 core opens 16 queue pairs. A gather takes the lane
+`table mod 4`, so concurrent table workers spread over the lanes and workers
+mapped to one lane take turns. Connecting, each control exchange, and each
+gather's READs are bounded by five seconds. A lane's READs in flight never
+exceed its confirmed depth: the client requests the smaller of its device's
+`max_qp_init_rd_atom` and the store's `max_qp_rd_atom`, and reads back the
+depth the device set. The worker polls completions on its own thread, spinning
+and yielding after 1024 empty polls. Selene's RDMA layer
+(`selene/src/shared/rdma.rs`) owns the devices, memory registrations and queue
+pairs of both ends.
 
 ## Failure states
 
-| Failure | Classification | Effect |
-|---|---|---|
-| Store unreachable, control connection closed, heartbeat timeout, store restart | Transient | The session reports `down` and reconnects with exponential backoff from 100 ms to 5 s; admission rejects requests |
-| READ completion `RETRY_EXC_ERR`, `RNR_RETRY_EXC_ERR`, or `WR_FLUSH_ERR`, or a READ exceeding the timeout | Transient | The gather fails, the link is withdrawn, and the session reconnects |
-| `version_unsupported`, `core_mismatch`, `plane_layout_mismatch`, a malformed message during connection setup, or a `HELLO_OK` that disagrees with the request | Fatal | At startup, loading fails; later, the store reports `failed` and the layer is poisoned |
-| A malformed or unexpected message in an established session | Transient | The link is withdrawn and the next connection validates the store again |
-| Invalid rkey or range, local protection error, or any other READ completion status | Fatal | The layer is poisoned, as for a disk read error |
-| `insufficient_memory`, `not_ready` | Transient | The session retries |
+A failure that a later connection may clear is transient: a lost store, control
+connection or heartbeat, a store that is still loading or short of queue-pair
+memory, and READs whose retries are exhausted, that are flushed, or that exceed
+the five-second bound. The session reports `down`, admission rejects requests,
+and the session reconnects with backoff from 100 ms to 5 s. Every other failure
+is fatal: a version, identity or layout disagreement, a malformed message during
+connection setup, and any other READ completion status. A fatal failure at
+startup fails loading; later, the store reports `failed` and the layer is
+poisoned, as for a disk read error.
 
 A transient gather failure does not disable the table. The worker zero-fills
 the frame only so the frame handshake can drain, and stores the error for that

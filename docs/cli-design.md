@@ -804,28 +804,14 @@ storage; RAM table storage holds both planes in host memory. The metric
 the row cache.
 
 `--embedding-table-storage fabric` keeps the row cache, the resident-scale
-default, and the host memory plan of disk storage, and replaces only the
-row-cache miss read: misses are read over RDMA READ from an
-[Engram store](engram-store.md) that holds the same signed core. Its settings
-are validated before CUDA initialization:
-
-| Combination | Result |
-|---|---|
-| `fabric` without `--embedding-table-store` | Rejected: the store endpoint is required |
-| `--embedding-table-store` with `disk` or `ram` | Rejected: the endpoint requires fabric storage |
-| `fabric` with `--embedding-table-cache-size 0` | Rejected: fabric storage requires the row cache |
-| `fabric` with `--embedding-table-workers` | Rejected: workers configure the disk reader |
-| `fabric` with resident scales | Allowed; enabled by default on discrete GPUs, as for `disk` |
-| `fabric` with `--rank`, serving one rank of a multi-host core | Rejected: fabric storage requires every rank in one process |
-| `fabric` in a build without the `engram-rdma` feature | Rejected: the build has no RDMA support |
-
-Fabric storage never falls back to local reads. A Flare process whose store is
-unreachable starts, reports the store `down`, and rejects requests with HTTP
-503 until the store session is ready; a store that holds another core or
-disagrees with the core's plane layout fails startup. Each process opens four
-queue pairs to the store and bounds connecting, control exchanges and each
-gather's READs by five seconds. The host configuration file and the desktop
-client's settings have no fabric storage choice.
+default, and the host memory plan of disk storage, and reads row-cache misses
+over RDMA READ from an [Engram store](engram-store.md) that holds the same
+signed core. Before CUDA initialization, the loader rejects fabric storage
+without `--embedding-table-store`, the endpoint with other storage modes,
+fabric storage with a zero row cache, with `--embedding-table-workers` or with
+`--rank`, and fabric storage in a build without the `engram-rdma` feature. The
+Engram store document specifies its outage behavior. The host configuration
+file and the desktop client's settings have no fabric storage choice.
 
 Ignition exports each recipe's canonical model name as its default serving
 alias, such as `DeepSeek-V4.1-Flash`. Checkpoint selectors such as

@@ -35,34 +35,20 @@ mod verbs;
 pub(crate) use client::{Reader, Session};
 
 use crate::{AdmissionError, Error};
-use std::{
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-/// Queue pairs between one serving process and its store.
-pub const DEFAULT_LANES: usize = 4;
-/// Bound on connecting, each control exchange, and each gather's RDMA reads.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(5000);
 pub(crate) const NO_RDMA: &str = "fabric embedding-table storage requires a Flare build with the engram-rdma feature; this build has no RDMA support";
 
-/// How a serving process reaches its Engram store.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    /// `HOST:PORT` of the store's control listener.
-    pub address: String,
-    pub lanes: usize,
-    pub timeout: Duration,
-}
-
-/// The identity and rank a session presents in `HELLO`.
+/// The store a table group connects to, and the identity and rank its session presents in
+/// `HELLO`.
 #[derive(Clone)]
 #[cfg_attr(not(feature = "engram-rdma"), allow(dead_code))]
 pub(crate) struct Connect {
-    pub endpoint: Endpoint,
+    /// `HOST:PORT` of the store's control listener.
+    pub address: String,
     /// SHA-256 of the signed core envelope; the store refuses any other core.
     pub identity: [u8; 32],
     pub rank: u32,

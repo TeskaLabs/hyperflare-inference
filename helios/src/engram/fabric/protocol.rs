@@ -71,45 +71,52 @@ pub(crate) struct QueuePair {
     pub psn: u32,
 }
 
+/// An `ERROR` code; the discriminant is its wire value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
 pub(crate) enum Code {
-    VersionUnsupported,
-    CoreMismatch,
-    PlaneLayoutMismatch,
-    InsufficientMemory,
-    NotReady,
+    VersionUnsupported = 1,
+    CoreMismatch = 2,
+    PlaneLayoutMismatch = 3,
+    InsufficientMemory = 4,
+    NotReady = 5,
 }
 
-/// Each code's wire value and name, and whether a later attempt may succeed: a store that is
-/// still loading or short of queue-pair memory may accept one; a version, identity, or layout
-/// disagreement persists until an operator changes a host.
-const CODES: [(Code, u16, &str, bool); 5] = [
-    (Code::VersionUnsupported, 1, "version_unsupported", false),
-    (Code::CoreMismatch, 2, "core_mismatch", false),
-    (Code::PlaneLayoutMismatch, 3, "plane_layout_mismatch", false),
-    (Code::InsufficientMemory, 4, "insufficient_memory", true),
-    (Code::NotReady, 5, "not_ready", true),
-];
-
 impl Code {
-    fn entry(self) -> (Code, u16, &'static str, bool) {
-        *CODES.iter().find(|entry| entry.0 == self).unwrap()
-    }
+    const ALL: [Self; 5] = [
+        Self::VersionUnsupported,
+        Self::CoreMismatch,
+        Self::PlaneLayoutMismatch,
+        Self::InsufficientMemory,
+        Self::NotReady,
+    ];
 
     fn from_wire(value: u16) -> io::Result<Self> {
-        CODES
-            .iter()
-            .find(|entry| entry.1 == value)
-            .map(|entry| entry.0)
+        Self::ALL
+            .into_iter()
+            .find(|code| *code as u16 == value)
             .ok_or_else(|| invalid("unknown Engram store error code"))
     }
 
+    /// The code's name, and whether a later attempt may succeed: a store that is still loading
+    /// or short of queue-pair memory may accept one; a version, identity, or layout
+    /// disagreement persists until an operator changes a host.
+    fn describe(self) -> (&'static str, bool) {
+        match self {
+            Self::VersionUnsupported => ("version_unsupported", false),
+            Self::CoreMismatch => ("core_mismatch", false),
+            Self::PlaneLayoutMismatch => ("plane_layout_mismatch", false),
+            Self::InsufficientMemory => ("insufficient_memory", true),
+            Self::NotReady => ("not_ready", true),
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
-        self.entry().2
+        self.describe().0
     }
 
     pub(crate) fn retryable(self) -> bool {
-        self.entry().3
+        self.describe().1
     }
 }
 
@@ -150,11 +157,6 @@ pub(crate) enum Message {
 
 pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
-}
-
-/// MTU values a RoCE path can use, in bytes.
-pub(crate) fn valid_mtu(mtu: u32) -> bool {
-    matches!(mtu, 256 | 512 | 1024 | 2048 | 4096)
 }
 
 pub(crate) fn encode(message: &Message) -> io::Result<Vec<u8>> {
@@ -205,7 +207,7 @@ pub(crate) fn encode(message: &Message) -> io::Result<Vec<u8>> {
         }
         Message::Error { code, message } => {
             body.push(ERROR);
-            body.extend_from_slice(&code.entry().1.to_be_bytes());
+            body.extend_from_slice(&(*code as u16).to_be_bytes());
             let text = message.as_bytes();
             let text = &text[..text.len().min(4096)];
             body.extend_from_slice(&(text.len() as u32).to_be_bytes());
@@ -627,7 +629,7 @@ mod tests {
             (Code::InsufficientMemory, 4, "insufficient_memory", true),
             (Code::NotReady, 5, "not_ready", true),
         ] {
-            assert_eq!(code.entry().1, wire);
+            assert_eq!(code as u16, wire);
             assert_eq!(Code::from_wire(wire).unwrap(), code);
             assert_eq!(code.name(), name);
             assert_eq!(code.retryable(), retryable);

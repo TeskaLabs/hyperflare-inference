@@ -1661,7 +1661,7 @@ mod tests {
         ]);
         let options = args.load_options();
         assert_eq!(options.embedding_table_storage, Some(Storage::Fabric));
-        assert_eq!(options.embedding_store().unwrap().address, "10.0.0.5:7700");
+        assert_eq!(options.embedding_table_store.as_deref(), Some("10.0.0.5:7700"));
         let forwarded = args.rank_options();
         for pair in [["--embedding-table-storage", "fabric"], ["--embedding-table-store", "10.0.0.5:7700"]] {
             assert!(forwarded.windows(2).any(|values| values == pair), "{pair:?}: {forwarded:?}");

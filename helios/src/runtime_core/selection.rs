@@ -60,16 +60,6 @@ impl LoadOptions {
         )
     }
 
-    /// The Engram store endpoint with its fixed lane count and timeout.
-    pub fn embedding_store(&self) -> Option<crate::engram::fabric::Endpoint> {
-        use crate::engram::fabric::{DEFAULT_LANES, DEFAULT_TIMEOUT, Endpoint};
-        self.embedding_table_store.as_ref().map(|address| Endpoint {
-            address: address.clone(),
-            lanes: DEFAULT_LANES,
-            timeout: DEFAULT_TIMEOUT,
-        })
-    }
-
     pub(super) fn embedding_resident_scales(&self, has_tables: bool, integrated: bool) -> bool {
         has_tables
             && self.cached_storage()
@@ -966,9 +956,6 @@ mod tests {
             assert_eq!(options.embedding_cache_bytes(true, integrated), disk.embedding_cache_bytes(true, integrated));
         }
         assert!(options.embedding_resident_scales(true, false));
-        let endpoint = options.embedding_store().unwrap();
-        assert_eq!((endpoint.lanes, endpoint.timeout.as_millis()), (4, 5000));
-        assert!(LoadOptions::default().embedding_store().is_none());
     }
 
     #[cfg(not(feature = "engram-rdma"))]
