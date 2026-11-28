@@ -1242,8 +1242,6 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
 mod tests {
     use super::*;
     use protobuf::wire;
-    use crate::runtime_core::Publisher;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     #[test]
     fn fabric_memory_plan_equals_the_disk_plan_and_disk_and_ram_are_unchanged() {
@@ -1477,188 +1475,6 @@ mod tests {
             assert_eq!(actual_peer_readers(owner_only, &peers)[0][&address], [0]);
         }
     }
-    /// Publish a two-rank core whose ranks run on separate hosts: the signed
-    /// deployment declares a cluster of `world` ranks. Rank bodies carry a RoCE
-    /// transport so the loader reaches the multi-host selection path.
-    fn published_multi_host(dir: &std::path::Path) -> (Publisher, Vec<u8>) {
-        use crate::core::{PayloadId, container, export, schema::wire as cwire};
-        use crate::runtime_core::wire as rwire;
-        let payload = b"identity payload".to_vec();
-        let id = PayloadId::of(&payload);
-        let raw = dir.join("weights.bin");
-        std::fs::write(&raw, &payload).unwrap();
-        let graph = dir.join("graph.bin");
-        std::fs::write(&graph, b"graph-bytes").unwrap();
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Identity".into(),
-            namespace: "identity".into(),
-            public_key,
-            development: false,
-        };
-        let contract = rwire::ServingContract {
-            model_id: "deepseek-v4.1-flash".into(),
-            served_names: vec!["recipe-alias".into()],
-            identity: "deepseek-v4.1-flash-gb202".into(),
-            max_sequence_tokens: 8,
-            prefill_chunk_size: 1,
-            pages: 1,
-            state_rows: 1,
-            page_tokens: 1,
-            model_contract: Some(rwire::ModelContract {
-                vocabulary: 8,
-                graphs: vec![rwire::GraphContract {
-                    graph: "decode".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let rank = cwire::RankBody {
-            rank: 0,
-            deployment_id: "gb202-tp2".into(),
-            context: Some(Default::default()),
-            allocations: vec![cwire::Allocation {
-                name: "device-0".into(),
-                nbytes: payload.len() as u64,
-                alignment: 4096,
-                ..Default::default()
-            }],
-            initializers: vec![cwire::Initializer {
-                allocation: "device-0".into(),
-                destination_offset: 0,
-                source: Some(cwire::PayloadUse {
-                    slice: Some(cwire::PayloadSlice {
-                        payload_id: id.as_bytes().to_vec(),
-                        offset: 0,
-                        nbytes: payload.len() as u64,
-                    }),
-                    role: cwire::PayloadRole::Weights as i32,
-                }),
-            }],
-            graphs: vec![cwire::Graph {
-                name: "decode".into(),
-                resource: 0,
-                node_count: 1,
-                ..Default::default()
-            }],
-            roce: Some(rwire::RoceTransport {
-                world: 2,
-                rank: 0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let request = export::PublishRequest {
-            core: cwire::CoreBody {
-                model_identity: "deepseek-v4.1-flash".into(),
-                hardware_identity: "gb202".into(),
-                frontend: Some(rwire::FrontendSettings::default()),
-                sampling_defaults: Some(rwire::DefaultSamplingParameters::default()),
-                publisher: Some(cwire::PublisherMetadata {
-                    namespace: "identity".into(),
-                    official_source: "https://huggingface.co/identity/model".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            payloads: vec![],
-            deployments: vec![export::PublishDeployment {
-                payloads: vec![],
-                body: cwire::DeploymentBody {
-                    deployment_id: "gb202-tp2".into(),
-                    architecture: vec![12, 0],
-                    tensor_parallel: 2,
-                    cluster: Some(rwire::Cluster {
-                        world: 2,
-                        export_id: "cluster-export".into(),
-                    }),
-                    contract: Some(contract),
-                    ..Default::default()
-                },
-                ranks: (0..2)
-                    .map(|index| {
-                        let mut body = rank.clone();
-                        body.rank = index;
-                        if let Some(roce) = body.roce.as_mut() {
-                            roce.rank = index;
-                        }
-                        export::PublishRank {
-                            body,
-                            payloads: if index == 0 {
-                                vec![export::PublishPayload {
-                                    role: cwire::PayloadRole::Weights,
-                                    relative: "weights/layer-000.safetensors".into(),
-                                    tensor: Some(container::COMPANION_TENSOR.into()),
-                                    source: container::Slice::new(
-                                        std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
-                                        0,
-                                        payload.len() as u64,
-                                    )
-                                    .unwrap(),
-                                    id,
-                                }]
-                            } else {
-                                Vec::new()
-                            },
-                            resources: vec![export::PublishResource {
-                                kind: cwire::ExecutableKind::Graph,
-                                path: graph.clone(),
-                                nbytes: 11,
-                            }],
-                        }
-                    })
-                    .collect(),
-            }],
-            core_id: [22u8; 32],
-            public_key,
-            accepted: "identity".into(),
-            no_weights: false,
-        };
-        export::publish(&request, &key, export::Destination::Directory(dir)).unwrap();
-        let metadata = crate::core::reader::Metadata::open(dir).unwrap();
-        (publisher, metadata.envelope)
-    }
-
-    #[test]
-    fn fabric_storage_is_rejected_for_a_multi_host_core_without_rank() {
-        use crate::engram::Storage;
-        let scratch =
-            std::env::temp_dir().join(format!("helios-fabric-multi-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&scratch);
-        std::fs::create_dir_all(&scratch).unwrap();
-        let (publisher, _envelope) = published_multi_host(&scratch);
-        let verified = crate::runtime_core::VerifiedCore::open(
-            &scratch,
-            std::slice::from_ref(&publisher),
-            None,
-        )
-        .unwrap();
-        let authorized = verified.authorize("identity", false).unwrap();
-        let progress = StartupProgress::silent();
-        let options = LoadOptions {
-            embedding_table_storage: Some(Storage::Fabric),
-            embedding_table_store: Some("10.0.0.5:7700".into()),
-            ..Default::default()
-        };
-        let error = match unsafe {
-            NativeModel::load_agreeing(authorized, &[0, 1], &options, &progress, &mut Ok)
-        } {
-            Ok(_) => panic!("fabric storage was accepted for a multi-host core"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains(
-                "fabric embedding-table storage requires every rank in one process"
-            ),
-            "{error}"
-        );
-        let _ = std::fs::remove_dir_all(&scratch);
-    }
 }
 
 /// Verified identity of an authorized core, taken from signed metadata only.
@@ -1757,11 +1573,14 @@ mod identity_tests {
     use crate::runtime_core::Publisher;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
+    /// Publish a core with one deployment of `tp` ranks. With `cluster`, the deployment
+    /// declares a multi-host cluster and every rank carries a RoCE transport.
     fn published(
         dir: &std::path::Path,
         model: &str,
         hardware: &str,
         tp: u32,
+        cluster: bool,
     ) -> (Publisher, Vec<u8>) {
         let payload = b"identity payload".to_vec();
         let id = PayloadId::of(&payload);
@@ -1850,6 +1669,10 @@ mod identity_tests {
                     deployment_id: format!("{hardware}-tp{tp}"),
                     architecture: vec![12, 0],
                     tensor_parallel: tp,
+                    cluster: cluster.then(|| crate::runtime_core::wire::Cluster {
+                        world: tp,
+                        export_id: "cluster-export".into(),
+                    }),
                     contract: Some(contract),
                     ..Default::default()
                 },
@@ -1857,6 +1680,11 @@ mod identity_tests {
                     .map(|index| export::PublishRank {
                         body: wire::RankBody {
                             rank: index,
+                            roce: cluster.then(|| crate::runtime_core::wire::RoceTransport {
+                                world: tp,
+                                rank: index,
+                                ..Default::default()
+                            }),
                             ..rank.clone()
                         },
                         payloads: if index == 0 {
@@ -1942,7 +1770,7 @@ mod identity_tests {
         let scratch = std::env::temp_dir().join(format!("helios-identity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).unwrap();
-        let (publisher, _envelope) = published(&scratch, "deepseek-v4.1-flash", "gb202", 2);
+        let (publisher, _envelope) = published(&scratch, "deepseek-v4.1-flash", "gb202", 2, false);
         let verified = crate::runtime_core::VerifiedCore::open(
             &scratch,
             std::slice::from_ref(&publisher),
@@ -1979,6 +1807,42 @@ mod identity_tests {
                 cluster: None,
                 ..before
             }
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn fabric_storage_is_rejected_for_a_multi_host_core_without_rank() {
+        let scratch =
+            std::env::temp_dir().join(format!("helios-fabric-multi-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (publisher, _envelope) = published(&scratch, "deepseek-v4.1-flash", "gb202", 2, true);
+        let authorized = crate::runtime_core::VerifiedCore::open(
+            &scratch,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap()
+        .authorize("identity", false)
+        .unwrap();
+        let options = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Fabric),
+            embedding_table_store: Some("10.0.0.5:7700".into()),
+            ..Default::default()
+        };
+        let progress = StartupProgress::silent();
+        // SAFETY: the loader rejects this core before any CUDA call.
+        let result =
+            unsafe { NativeModel::load_agreeing(authorized, &[0], &options, &progress, &mut Ok) };
+        let Err(error) = result else {
+            panic!("fabric storage was accepted for a multi-host core");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("fabric embedding-table storage requires every rank in one process"),
+            "{error}"
         );
         let _ = std::fs::remove_dir_all(&scratch);
     }
