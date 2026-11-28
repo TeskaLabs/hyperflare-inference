@@ -29,26 +29,22 @@ fn request_spec(slot: usize, generation: u64) -> RequestSpec {
     spec
 }
 
-fn failed_completion_records(scheduler: &RequestScheduler, fence: Fence) -> Vec<CompletionRecord> {
-    // A frame whose Engram gather failed retires each lane as a device error at the
-    // request's committed progress: no token, no snapshot, and the request fails.
-    let submission = &scheduler.submissions[&fence];
-    let mut records = vec![CompletionRecord::default(); 2];
-    for (row, lane) in submission.lanes.iter().enumerate() {
-        let Ok(request) = scheduler.request(lane.request) else {
-            continue;
-        };
-        let _ = row;
-        records[lane.request.slot as usize] = CompletionRecord {
-            generation: lane.request.generation as i64,
-            submission_sequence: fence.0 as i64,
-            status: 3,
-            consumed_tokens: request.consumed_tokens as i64,
-            generated_tokens: request.generated_tokens as i64,
-            token_id: -1,
-            error_code: 1,
-            ..Default::default()
-        };
+/// The records the runtime worker delivers for the frame at `fence`: each lane whose slot
+/// is set in `withheld` carries the device error that `CompletionRecord::withhold` writes
+/// at the request's committed progress, and every other lane completes normally.
+fn withheld_completion_records(
+    scheduler: &RequestScheduler,
+    fence: Fence,
+    withheld: [bool; 2],
+) -> Vec<CompletionRecord> {
+    let mut records = completion_records(scheduler, fence);
+    for lane in &scheduler.submissions[&fence].lanes {
+        let slot = lane.request.slot as usize;
+        if withheld[slot]
+            && let Ok(request) = scheduler.request(lane.request)
+        {
+            records[slot].withhold(request.consumed_tokens, request.generated_tokens);
+        }
     }
     records
 }
@@ -379,7 +375,10 @@ impl Fixture {
                 s.commit(&plan, Fence(s.submitted.0 + 1)).unwrap();
                 self.last_plan = Some(plan);
             }
-            3 => {
+            // Action 3 completes the oldest frame; action 7 completes it as a frame whose
+            // Engram gather failed, so every lane is withheld.
+            3 | 7 => {
+                let frame_failed = action[0] == 7;
                 let s = &mut self.scheduler;
                 let fence = *s.submissions.first_key_value().unwrap().0;
                 let members: Vec<usize> = s
@@ -393,7 +392,8 @@ impl Fixture {
                     .iter()
                     .map(|slot| slot.request.is_none() && !slot.retiring)
                     .collect();
-                let records = completion_records_with_sticky_withhold(s, fence, &self.failed);
+                let withheld = if frame_failed { [true; 2] } else { self.failed };
+                let records = withheld_completion_records(s, fence, withheld);
                 let protected = s
                     .retired
                     .iter()
@@ -408,7 +408,13 @@ impl Fixture {
                     })
                     .collect::<Vec<_>>();
                 s.complete(fence, &records, Default::default()).unwrap();
-                update_failed_after_complete(s, &mut self.failed, false, &members, &was_free);
+                update_failed_after_complete(
+                    s,
+                    &mut self.failed,
+                    frame_failed,
+                    &members,
+                    &was_free,
+                );
                 for (slot, through, pages, snapshots) in protected {
                     let retired = s
                         .retired
@@ -433,24 +439,6 @@ impl Fixture {
                         "first completion released snapshots referenced by a later frame"
                     );
                 }
-            }
-            7 => {
-                let s = &mut self.scheduler;
-                let fence = *s.submissions.first_key_value().unwrap().0;
-                let members: Vec<usize> = s
-                    .submissions[&fence]
-                    .lanes
-                    .iter()
-                    .map(|lane| lane.request.slot as usize)
-                    .collect();
-                let was_free: Vec<bool> = s
-                    .slots
-                    .iter()
-                    .map(|slot| slot.request.is_none() && !slot.retiring)
-                    .collect();
-                let records = failed_completion_records(s, fence);
-                s.complete(fence, &records, Default::default()).unwrap();
-                update_failed_after_complete(s, &mut self.failed, true, &members, &was_free);
             }
             4 => {
                 let s = &mut self.scheduler;
@@ -591,34 +579,6 @@ fn update_failed_after_complete(
             failed[slot] = true;
         }
     }
-}
-
-fn completion_records_with_sticky_withhold(
-    scheduler: &RequestScheduler,
-    fence: Fence,
-    failed: &[bool; 2],
-) -> Vec<CompletionRecord> {
-    // A frame already submitted for a request whose earlier frame failed is withheld too:
-    // the runtime worker withholds every lane of a frame that references a failed request.
-    let mut records = completion_records(scheduler, fence);
-    for (row, lane) in scheduler.submissions[&fence].lanes.iter().enumerate() {
-        let _ = row;
-        if failed[lane.request.slot as usize]
-            && let Ok(request) = scheduler.request(lane.request)
-        {
-            records[lane.request.slot as usize] = CompletionRecord {
-                generation: lane.request.generation as i64,
-                submission_sequence: fence.0 as i64,
-                status: 3,
-                consumed_tokens: request.consumed_tokens as i64,
-                generated_tokens: request.generated_tokens as i64,
-                token_id: -1,
-                error_code: 1,
-                ..Default::default()
-            };
-        }
-    }
-    records
 }
 
 #[derive(Default, Debug)]
@@ -806,7 +766,12 @@ fn scheduler_matches_lifecycle_model() {
             if action[0] == 7 {
                 coverage.failed_completion = true;
             }
-            if action[0] == 3 && before[14] == 1 {
+            // An ordinary completion withholds a live participant whose slot is flagged.
+            if action[0] == 3
+                && (0..2).any(|slot| {
+                    before[10] & (1 << slot) != 0 && before[2 + slot] == 1 && before[14 + slot] == 1
+                })
+            {
                 coverage.withheld_completion = true;
             }
             coverage.uncertain_drain |= action[0] == 5 && before[8] != 0;

@@ -379,10 +379,10 @@
     drop the RoCE link (state down, then ready). Check that no streamed token
     follows the failure. Close when the three cases pass.
 
-[ ] Allow fabric Engram storage on multi-host cores. LoadOptions::select
-    rejects it with --rank because a rank process's frame completion carries
-    no Engram failure to rank zero. Close when the rank wire reports the failed
-    frame and rank zero retires its requests.
+[ ] Allow fabric Engram storage on multi-host cores. The loader rejects it for
+    a multi-host core, with or without --rank, because a rank process's frame
+    completion carries no Engram failure to rank zero. Close when the rank wire
+    reports the failed frame and rank zero retires its requests.
 
 [ ] Add a test that a transient fabric gather error leaves a Shared Engram layer
     usable for the next sequence of the same frame. It needs CUDA staging frames

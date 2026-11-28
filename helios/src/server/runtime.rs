@@ -2917,26 +2917,7 @@ fn withhold(
     {
         row.fill(-1.0);
     }
-    withhold_record(&mut completion.records[slot], consumed_tokens, generated_tokens);
-}
-
-fn withhold_record(
-    record: &mut crate::execution::CompletionRecord,
-    consumed_tokens: u64,
-    generated_tokens: u32,
-) {
-    record.consumed_tokens = consumed_tokens as i64;
-    record.generated_tokens = i64::from(generated_tokens);
-    record.token_id = -1;
-    record.status = 3;
-    record.error_code = 0;
-    if let Some(vector) = record.vector.as_mut() {
-        vector.emitted_count = 0;
-        vector.offered_drafts = 0;
-        vector.accepted_drafts = 0;
-        vector.copy_offered_mask = 0;
-        vector.tokens.fill(-1);
-    }
+    completion.records[slot].withhold(consumed_tokens, generated_tokens);
 }
 
 fn cancel_stopped(

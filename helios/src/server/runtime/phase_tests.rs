@@ -1439,7 +1439,7 @@ fn withheld_records_emit_no_tokens_and_keep_the_completion_contract() {
             tokens: vec![41, 42, -1, -1],
         }),
     };
-    withhold_record(&mut record, 128, 3);
+    record.withhold(128, 3);
     assert_eq!(
         (record.status, record.token_id, record.consumed_tokens, record.generated_tokens),
         (3, -1, 128, 3)

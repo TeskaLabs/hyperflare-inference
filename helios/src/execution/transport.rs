@@ -294,6 +294,25 @@ impl CompletionRecord {
         Ok(())
     }
 
+    /// Rewrite this record as a device error at the request's committed progress. It emits
+    /// no token, and its token vector reports no emitted, offered, or accepted drafts, so the
+    /// scheduler retires the request without a snapshot.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn withhold(&mut self, consumed_tokens: u64, generated_tokens: u32) {
+        self.consumed_tokens = consumed_tokens as i64;
+        self.generated_tokens = i64::from(generated_tokens);
+        self.token_id = -1;
+        self.status = 3;
+        self.error_code = 0;
+        if let Some(vector) = self.vector.as_mut() {
+            vector.emitted_count = 0;
+            vector.offered_drafts = 0;
+            vector.accepted_drafts = 0;
+            vector.copy_offered_mask = 0;
+            vector.tokens.fill(-1);
+        }
+    }
+
     pub fn fields(&self) -> Vec<i64> {
         let mut values = vec![
             self.generation,

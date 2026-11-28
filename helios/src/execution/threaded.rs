@@ -57,11 +57,12 @@ fn receive<T>(
             .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
     }
 }
+
 /// Merge each in-process rank's completion into the root completion: the agreement check,
 /// the timing merge, and the sticky Engram failure merge. A failure observed on one rank
 /// invalidates the frame for every rank, so any peer's `engram_failure` is carried to the
 /// root completion the shared scheduler sees.
-pub(super) fn merge_peer_completions(
+fn merge_peer_completions(
     root: &mut FrameCompletion,
     manifest: &ExecutionManifest,
     completions: impl IntoIterator<Item = FrameCompletion>,
@@ -2390,9 +2391,10 @@ mod tests {
             worker.join().unwrap();
         }
 
-        // Rank zero's local completion succeeds; peer 1's Engram gather failed, so its
-        // completion carries the store error. The merged root must surface that failure.
-        let mut root = FrameCompletion {
+        // Rank zero's local completion succeeds, and one of the two peers' Engram gathers
+        // failed, so that peer's completion carries the store error. The merged root carries
+        // it whichever peer observed it, and a later successful peer does not clear it.
+        let completion = |engram_failure| FrameCompletion {
             fence: Fence(1),
             graph_index: 0,
             timing: crate::execution::ExecutionTiming::default(),
@@ -2405,53 +2407,19 @@ mod tests {
             prompt_logprobs: None,
             proposal_confidence: None,
             speculative_survival: None,
-            engram_failure: None,
+            engram_failure,
         };
-        let peer_ok = FrameCompletion {
-            fence: Fence(1),
-            graph_index: 0,
-            timing: crate::execution::ExecutionTiming::default(),
-            records: vec![crate::execution::CompletionRecord {
-                status: 1,
-                ..Default::default()
-            }]
-            .into(),
-            logprobs: None,
-            prompt_logprobs: None,
-            proposal_confidence: None,
-            speculative_survival: None,
-            engram_failure: None,
-        };
-        let peer_failed = FrameCompletion {
-            fence: Fence(1),
-            graph_index: 0,
-            timing: crate::execution::ExecutionTiming::default(),
-            records: vec![crate::execution::CompletionRecord {
-                status: 1,
-                ..Default::default()
-            }]
-            .into(),
-            logprobs: None,
-            prompt_logprobs: None,
-            proposal_confidence: None,
-            speculative_survival: None,
-            engram_failure: Some(invalid("embedding table store is unreachable")),
-        };
+        let failed = || Some(invalid("embedding table store is unreachable"));
         let manifest = super::super::tests::manifest();
-        merge_peer_completions(
-            &mut root,
-            &manifest,
-            [peer_ok, peer_failed].into_iter(),
-        )
-        .unwrap();
-        assert!(
-            root.engram_failure.is_some(),
-            "a peer's Engram failure must reach the root completion"
-        );
-        assert_eq!(
-            root.engram_failure.as_ref().unwrap().to_string(),
-            "embedding table store is unreachable"
-        );
+        for peers in [[None, failed()], [failed(), None]] {
+            let mut root = completion(None);
+            merge_peer_completions(&mut root, &manifest, peers.map(completion)).unwrap();
+            assert_eq!(
+                root.engram_failure.map(|error| error.to_string()).as_deref(),
+                Some("embedding table store is unreachable"),
+                "a peer's Engram failure must reach the root completion"
+            );
+        }
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

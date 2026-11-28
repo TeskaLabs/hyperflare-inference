@@ -49,12 +49,6 @@ const POLL: Duration = Duration::from_millis(100);
 /// A client that sends no heartbeat for this long is dropped and its queue pairs destroyed.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub struct Options {
-    /// Address of the control listener. It must be an address of the RoCE interface whose
-    /// GID the store's queue pairs use.
-    pub listen: SocketAddr,
-}
-
 /// One distinct plane registered for remote READ. The registration is declared first so it is
 /// released before its memory.
 struct Served {
@@ -142,11 +136,12 @@ impl Drop for Running {
 }
 
 /// Decode the authorized core's catalog, then load, register and serve the planes of every
-/// rank of its deployment. `report` receives the startup lines. Returns once serving has
-/// started; dropping the result stops it.
+/// rank of its deployment. `listen` is the control listener's address; it must be an
+/// address of the RoCE interface whose GID the store's queue pairs use. `report` receives
+/// the startup lines. Returns once serving has started; dropping the result stops it.
 pub fn start(
     core: AuthorizedCore,
-    options: &Options,
+    listen: SocketAddr,
     report: &mut dyn FnMut(String),
 ) -> Result<Running> {
     let catalog = crate::runtime_core::engram_catalog(core)?;
@@ -158,7 +153,7 @@ pub fn start(
             (rank, index.tables.iter().map(|table| table.planes).collect::<Vec<[Plane; 2]>>())
         })
         .collect::<Vec<_>>();
-    serve(options.listen, catalog.identity, world, &catalog.files, &ranks, report)
+    serve(listen, catalog.identity, world, &catalog.files, &ranks, report)
 }
 
 fn serve(

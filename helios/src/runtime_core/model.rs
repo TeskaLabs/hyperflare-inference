@@ -386,6 +386,16 @@ impl NativeModel {
             }
             (None, None) => None,
         };
+        // A multi-host core serves one rank per host even when --rank is omitted, and a rank
+        // process cannot report a frame that read zeroed rows to rank zero. Reject fabric
+        // storage here, before any GPU or weight work, rather than at the store handshake.
+        if cluster.is_some()
+            && options.embedding_table_storage == Some(crate::engram::Storage::Fabric)
+        {
+            return Err(invalid(
+                "fabric embedding-table storage requires every rank in one process",
+            ));
+        }
         let transports = std::mem::take(&mut descriptor.rank_roce);
         if devices.len() != transports.len()
             || devices.iter().collect::<HashSet<_>>().len() != devices.len()

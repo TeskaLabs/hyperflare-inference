@@ -10,8 +10,8 @@ Fabric storage is implemented behind the `engram-rdma` Cargo feature of
 `flare-helios` and `flare-cli`, which links `libibverbs` and requires Linux;
 the store host requires Linux 6.2 or later.
 Release builds do not enable it. A core whose ranks run in separate processes,
-such as a multi-host core served with `--rank`, cannot use it. It is not
-qualified on any hardware or core; see [Qualification](#qualification).
+such as any multi-host core, cannot use it. It is not qualified on any
+hardware or core; see [Qualification](#qualification).
 
 ## Dataflow
 

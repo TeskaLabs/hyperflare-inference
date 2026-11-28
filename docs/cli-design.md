@@ -824,10 +824,11 @@ queue, and reads row-cache misses over RDMA READ from an
 warming applies only to disk storage. Before CUDA initialization, the loader
 rejects fabric storage without `--embedding-table-store`, the endpoint with
 other storage modes, fabric storage with a zero row cache, with
-`--embedding-table-workers` or with `--rank`, and fabric storage in a build
-without the `engram-rdma` feature. The Engram store document specifies its
-outage behavior and host requirements. The host configuration file and the
-desktop client's settings have no fabric storage choice.
+`--embedding-table-workers`, with `--rank` or for a multi-host core served
+without it, and fabric storage in a build without the `engram-rdma` feature.
+The Engram store document specifies its outage behavior and host
+requirements. The host configuration file and the desktop client's settings
+have no fabric storage choice.
 
 Ignition exports each recipe's canonical model name as its default serving
 alias, such as `DeepSeek-V4.1-Flash`. Checkpoint selectors such as

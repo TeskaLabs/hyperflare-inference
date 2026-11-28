@@ -20,7 +20,7 @@ pub fn run(args: EngramStore) -> Result<()> {
     }
     let store = flare_helios::engram::fabric::store::start(
         core,
-        &flare_helios::engram::fabric::store::Options { listen: args.listen },
+        args.listen,
         &mut |line| eprintln!("{line}"),
     )?;
     eprintln!(
